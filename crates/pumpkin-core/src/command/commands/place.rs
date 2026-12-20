@@ -24,8 +24,10 @@ use crate::command::errors::error_types::CommandErrorType;
 use crate::command::node::dispatcher::CommandDispatcher;
 use crate::command::node::{CommandExecutor, CommandExecutorResult};
 use crate::world::block_placer::WorldBlockPlacer;
+use crate::world::generation_cache::WorldGenerationCache;
 use pumpkin_world::generation::feature::configured_features::CONFIGURED_FEATURES;
 use pumpkin_world::generation::feature::placed_features::{Feature, PLACED_FEATURES};
+use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::generation::structure::structures::StructureGeneratorContext;
 use pumpkin_world::generation::structure::structures::jigsaw::{
     PoolElementStructurePiece, place_pool_element_templates,
@@ -575,70 +577,25 @@ impl CommandExecutor for PlaceFeatureExecutor {
             BlockPos::new(p.x as i32, p.y as i32, p.z as i32)
         });
 
-        let world_gen = context.world().level.world_gen();
-        let cx = block_pos.0.x >> 4;
-        let cz = block_pos.0.z >> 4;
-        let mut chunk = ProtoChunk::new(cx, cz, &world_gen);
-        let generation_bottom_y = chunk.generation_bottom_y();
-        let generation_height = chunk.generation_height();
-        let chunk_min_y = chunk.bottom_y() as i32;
-        let chunk_height = chunk.height() as i32;
-        let surface_y = ground_y(block_pos.0.y, chunk_min_y, chunk_height);
+        // Vanilla places the feature into the live level, so it can reach past the chunk
+        // border and sees the real terrain.
+        let mut cache = WorldGenerationCache::new(context.world().clone(), &block_pos);
+        let generation_bottom_y = cache.get_center_chunk().generation_bottom_y();
+        let generation_height = cache.get_center_chunk().generation_height();
 
-        let ground = surface_y as i16;
-        chunk.flat_surface_height_map = [ground; 256];
-        chunk.flat_ocean_floor_height_map = [ground; 256];
-        chunk.flat_motion_blocking_height_map = [ground; 256];
-        chunk.flat_motion_blocking_no_leaves_height_map = [ground; 256];
-
-        // Feature generation runs against a synthetic solid terrain, not the
-        // live chunk. Features that depend on existing air, caves, or fluids
-        // may therefore differ from normal world generation.
-        for x in 0..CHUNK_DIM {
-            for z in 0..CHUNK_DIM {
-                for y in chunk_min_y..surface_y {
-                    chunk.set_block_state(x, y, z, Block::STONE.default_state);
-                }
-                chunk.set_block_state(x, surface_y, z, Block::GRASS_BLOCK.default_state);
-            }
-        }
-
-        let snapshot = snapshot_blocks(&chunk, cx, cz, chunk_min_y, chunk_height);
-
-        let reg = CommandBlockRegistry;
         let seed = hash_block_pos(block_pos.0.x, block_pos.0.y, block_pos.0.z) as u64;
         let mut random = RandomGenerator::Legacy(LegacyRand::from_seed(seed));
 
         configured.generate(
-            &mut chunk,
-            &reg,
+            &mut cache,
+            &CommandBlockRegistry,
             generation_bottom_y,
             generation_height,
             key,
             &mut random,
             block_pos,
         );
-
-        let mut placer = WorldBlockPlacer::new(context.world());
-        apply_delta(
-            &chunk,
-            &snapshot,
-            cx,
-            cz,
-            chunk_min_y,
-            chunk_height,
-            &mut placer,
-        );
-
-        for nbt in chunk.pending_block_entities.drain(..) {
-            placer.block_entity_nbts.push(nbt);
-        }
-
-        placer.finalize();
-        context
-            .world()
-            .queue_block_updates(&placer.changed_positions);
-        context.world().flush_block_updates();
+        cache.apply();
 
         context.source.send_feedback(
             pumpkin_macros::translate_cross!(
